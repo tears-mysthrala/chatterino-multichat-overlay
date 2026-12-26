@@ -160,6 +160,9 @@ multichat components, not independent startup requests from every plugin.
 
 ## Development checks
 
+CI runs on pull requests, pushes to `main`, and tags. To check a branch before
+opening a pull request, select **Actions → CI → Run workflow** and choose the branch.
+
 For changes in this repository, run:
 
 ```powershell
