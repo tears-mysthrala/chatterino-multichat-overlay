@@ -5,36 +5,76 @@ import "sync"
 type Hub struct {
 	mu           sync.RWMutex
 	historyLimit int
-	history      map[string][]Message
+	history      map[string]*panelHistory
 	subscribers  map[string]map[chan Message]struct{}
 }
 
 func NewHub(historyLimit int) *Hub {
-	return &Hub{historyLimit: historyLimit, history: map[string][]Message{}, subscribers: map[string]map[chan Message]struct{}{}}
+	return &Hub{historyLimit: historyLimit, history: map[string]*panelHistory{}, subscribers: map[string]map[chan Message]struct{}{}}
+}
+
+type messageKey struct{ platform, id string }
+
+// The hub lock protects both the replay window and its ID index.
+type panelHistory struct {
+	messages []Message
+	oldest   int
+	seen     map[messageKey]struct{}
+}
+
+func (p *panelHistory) add(m Message, limit int) bool {
+	if limit <= 0 {
+		return true
+	}
+	key := messageKey{m.Platform, m.ID}
+	if m.ID != "" {
+		if _, duplicate := p.seen[key]; duplicate {
+			return false
+		}
+		if p.seen == nil {
+			p.seen = make(map[messageKey]struct{})
+		}
+		p.seen[key] = struct{}{}
+	}
+	if len(p.messages) < limit {
+		p.messages = append(p.messages, m)
+	} else {
+		old := &p.messages[p.oldest]
+		if old.ID != "" {
+			delete(p.seen, messageKey{old.Platform, old.ID})
+		}
+		*old = m
+		p.oldest = (p.oldest + 1) % limit
+	}
+	return true
+}
+
+func (p *panelHistory) replay() []Message {
+	if p == nil || len(p.messages) == 0 {
+		return nil
+	}
+	out := make([]Message, 0, len(p.messages))
+	out = append(out, p.messages[p.oldest:]...)
+	return append(out, p.messages[:p.oldest]...)
 }
 
 func (h *Hub) Publish(message Message) {
 	h.mu.Lock()
-	if message.ID != "" {
-		for _, existing := range h.history[message.Panel] {
-			if existing.Platform == message.Platform && existing.ID == message.ID {
-				h.mu.Unlock()
-				return
-			}
-		}
+	defer h.mu.Unlock()
+	history := h.history[message.Panel]
+	if history == nil {
+		history = &panelHistory{}
+		h.history[message.Panel] = history
 	}
-	history := append(h.history[message.Panel], message)
-	if len(history) > h.historyLimit {
-		history = history[len(history)-h.historyLimit:]
+	if !history.add(message, h.historyLimit) {
+		return
 	}
-	h.history[message.Panel] = history
 	for subscriber := range h.subscribers[message.Panel] {
 		select {
 		case subscriber <- message:
 		default:
 		}
 	}
-	h.mu.Unlock()
 }
 
 func (h *Hub) Subscribe(panel string) (<-chan Message, []Message, func()) {
@@ -44,7 +84,7 @@ func (h *Hub) Subscribe(panel string) (<-chan Message, []Message, func()) {
 		h.subscribers[panel] = map[chan Message]struct{}{}
 	}
 	h.subscribers[panel][channel] = struct{}{}
-	history := append([]Message(nil), h.history[panel]...)
+	history := h.history[panel].replay()
 	h.mu.Unlock()
 	return channel, history, func() {
 		h.mu.Lock()
@@ -59,7 +99,7 @@ func (h *Hub) Stats() (panels, subscribers, messages int) {
 	defer h.mu.RUnlock()
 	panels = len(h.history)
 	for _, history := range h.history {
-		messages += len(history)
+		messages += len(history.messages)
 	}
 	for _, panelSubscribers := range h.subscribers {
 		subscribers += len(panelSubscribers)
@@ -72,7 +112,7 @@ func (h *Hub) Snapshot() map[string][]Message {
 	defer h.mu.RUnlock()
 	out := make(map[string][]Message, len(h.history))
 	for panel, history := range h.history {
-		out[panel] = append([]Message(nil), history...)
+		out[panel] = history.replay()
 	}
 	return out
 }
